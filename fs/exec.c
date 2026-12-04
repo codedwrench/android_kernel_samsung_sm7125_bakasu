@@ -62,6 +62,9 @@
 #include <linux/oom.h>
 #include <linux/compat.h>
 #include <linux/vmalloc.h>
+#ifdef CONFIG_KSU_SUSFS
+#include <linux/susfs_def.h>
+#endif
 #include <linux/task_integrity.h>
 
 #include <linux/uaccess.h>
@@ -1870,6 +1873,18 @@ extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr,
 				void *argv, void *envp, int *flags, int *retval);
 #endif
 
+#ifdef CONFIG_KSU_SUSFS
+extern struct static_key_true ksu_su_compat_enabled;
+extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;
+extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,
+			void *envp, int *flags);
+extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
+				void *envp, int *flags);
+extern int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
+				void *envp, int *flags, int *retval);
+#include "bakasu_preinit.h"
+#endif // #ifdef CONFIG_KSU_SUSFS
+
 /*
  * sys_execve() executes a new program.
  */
@@ -1883,12 +1898,51 @@ static int __do_execve_file(int fd, struct filename *filename,
 	struct files_struct *displaced;
 	int retval;
 
+#ifdef CONFIG_KSU_SUSFS
+	bool is_su_session = false;
+	struct filename *preinit_filename = NULL;
+	struct user_arg_ptr preinit_argv, preinit_envp;
+	int preinit_fd = -1, preinit_exec_fd = 0, preinit_exec_flags = 0;
+	bool preinit_committed = false;
+#endif // #ifdef CONFIG_KSU_SUSFS
+
 #ifdef CONFIG_KSU_MANUAL_HOOK
 	ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
 #endif
 
 	if (IS_ERR(filename))
 		return PTR_ERR(filename);
+	
+#ifdef CONFIG_KSU_SUSFS
+	if (!file && filename && current->pid == 1) {
+		struct filename *runner;
+
+		runner = bakasu_preinit_prepare(filename, &argv, &preinit_fd);
+		if (runner) {
+			preinit_filename = filename;
+			filename = runner;
+			preinit_argv = argv;
+			preinit_envp = envp;
+			preinit_exec_fd = fd;
+			preinit_exec_flags = flags;
+		}
+	}
+retry_exec:
+#endif
+	pathbuf = NULL;
+	bprm = NULL;
+	displaced = NULL;
+#ifdef CONFIG_KSU_SUSFS
+	if (!filename || likely(susfs_is_current_proc_no_su()))
+		goto orig_flow;
+	if (static_branch_likely(&ksu_su_compat_enabled)) {
+		if (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted))
+			is_su_session = !ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
+		else
+			is_su_session = !ksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);
+	}
+orig_flow:
+#endif
 
 	/*
 	 * We move the actual failure in case of RLIMIT_NPROC excess from
@@ -2011,8 +2065,18 @@ static int __do_execve_file(int fd, struct filename *filename,
 	}
 
 	retval = exec_binprm(bprm);
+#ifdef CONFIG_KSU_SUSFS
+	/* flush_old_exec() has replaced the old mm: retry is no longer safe. */
+	if (preinit_filename && retval < 0 && !bprm->mm)
+		preinit_committed = true;
+#endif
 	if (retval < 0)
 		goto out;
+	
+#ifdef CONFIG_KSU_SUSFS
+	if (unlikely(is_su_session))
+		(void)ksu_handle_post_execveat_sucompat(&fd, &filename, &argv, &envp, &flags, &retval);
+#endif // #ifdef CONFIG_KSU_SUSFS
 
 	/* execve succeeded */
 	current->fs->in_exec = 0;
@@ -2020,10 +2084,15 @@ static int __do_execve_file(int fd, struct filename *filename,
 	membarrier_execve(current);
 	acct_update_integrals(current);
 	task_numa_free(current, false);
+
 	free_bprm(bprm);
 	kfree(pathbuf);
 	if (filename)
 		putname(filename);
+#ifdef CONFIG_KSU_SUSFS
+	if (preinit_filename)
+		putname(preinit_filename);
+#endif
 	if (displaced)
 		put_files_struct(displaced);
 	return retval;
@@ -2046,9 +2115,28 @@ out_files:
 	if (displaced)
 		reset_files_struct(displaced);
 out_ret:
-	#ifdef CONFIG_KSU_MANUAL_HOOK
+#ifdef CONFIG_KSU_MANUAL_HOOK
 	ksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);
-	#endif
+#endif
+#ifdef CONFIG_KSU_SUSFS
+	if (preinit_filename) {
+		/* reset_files_struct() must restore the table owning the fd first. */
+		bakasu_preinit_close(&preinit_fd);
+		putname(filename);
+		filename = preinit_filename;
+		preinit_filename = NULL;
+		if (!preinit_committed && !fatal_signal_pending(current)) {
+			pr_warn("KernelSU: preinit exec failed (%d), retrying init\n", retval);
+			fd = preinit_exec_fd;
+			flags = preinit_exec_flags;
+			argv = preinit_argv;
+			envp = preinit_envp;
+			file = NULL;
+			is_su_session = false;
+			goto retry_exec;
+		}
+	}
+#endif
 	if (filename)
 		putname(filename);
 	return retval;

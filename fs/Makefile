@@ -20,6 +20,13 @@ else
 obj-y +=	no-block.o
 endif
 
+obj-$(CONFIG_KSU_SUSFS) += susfs.o
+# susfs: kernel_read() changed signature in v4.14; some 4.9 backport the new one.
+# Detect by signature, not by version.
+ifeq ($(shell grep -q "ssize_t kernel_read" $(srctree)/fs/read_write.c $(srctree)/fs/exec.c 2>/dev/null; echo $$?),0)
+CFLAGS_susfs.o += -DSUSFS_KERNEL_READ_NEW
+endif
+
 obj-$(CONFIG_PROC_FS) += proc_namespace.o
 obj-$(CONFIG_PROC_DLOG) += dlog_hook.o
 
@@ -137,3 +144,4 @@ obj-$(CONFIG_CEPH_FS)		+= ceph/
 obj-$(CONFIG_PSTORE)		+= pstore/
 obj-$(CONFIG_EFIVAR_FS)		+= efivarfs/
 obj-$(CONFIG_EROFS_FS)		+= erofs/
+
