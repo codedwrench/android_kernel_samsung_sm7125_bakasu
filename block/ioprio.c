@@ -61,6 +61,32 @@ int set_task_ioprio(struct task_struct *task, int ioprio)
 }
 EXPORT_SYMBOL_GPL(set_task_ioprio);
 
+
+#ifdef CONFIG_KSU
+/*
+ * Hide Android app UIDs from getpriority()/setpriority() and
+ * ioprio_get()/ioprio_set() UID enumeration. Detectors such as Chunqiu
+ * Native Check walk the app UID range with getpriority(PRIO_USER, uid)
+ * to discover hidden packages; an app caller must not be able to see
+ * another app UID this way.
+ */
+static inline bool ksu_hide_app_uid(uid_t uid)
+{
+	uid_t caller = current_uid().val % 100000;
+	uid_t target = uid % 100000;
+
+	if (caller < 10000 || caller > 99999)
+		return false;
+	if (caller == target)
+		return false;
+	return (target >= 10000 && target <= 19999) ||
+	       (target >= 90000 && target <= 99999);
+}
+#endif
+#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+extern bool susfs_is_priority_uid_filtered(uid_t uid);
+#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+
 SYSCALL_DEFINE3(ioprio_set, int, which, int, who, int, ioprio)
 {
 	int class = IOPRIO_PRIO_CLASS(ioprio);
@@ -93,6 +119,10 @@ SYSCALL_DEFINE3(ioprio_set, int, which, int, who, int, ioprio)
 	}
 
 	ret = -ESRCH;
+#ifdef CONFIG_KSU
+	if (which == IOPRIO_WHO_USER && who && ksu_hide_app_uid((uid_t)who))
+		return -ESRCH;
+#endif
 	rcu_read_lock();
 	switch (which) {
 		case IOPRIO_WHO_PROCESS:
@@ -121,7 +151,15 @@ SYSCALL_DEFINE3(ioprio_set, int, which, int, who, int, ioprio)
 			if (!who)
 				user = current_user();
 			else
+#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+			{
+				if (current_uid().val >= 10000 && susfs_is_priority_uid_filtered(uid.val))
+					break;
 				user = find_user(uid);
+			}
+#else
+				user = find_user(uid);
+#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
 
 			if (!user)
 				break;
@@ -214,7 +252,15 @@ SYSCALL_DEFINE2(ioprio_get, int, which, int, who)
 			if (!who)
 				user = current_user();
 			else
+#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+			{
+				if (current_uid().val >= 10000 && susfs_is_priority_uid_filtered(uid.val))
+					break;
 				user = find_user(uid);
+			}
+#else
+				user = find_user(uid);
+#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
 
 			if (!user)
 				break;
